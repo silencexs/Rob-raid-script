@@ -13,7 +13,7 @@ end
 
 local active = true
 local cleanups = {}
-local runtime = {gameRef = game}
+local runtime = {gameRef = game, version = 4}
 function runtime.alive()
     return active
 end
@@ -58,14 +58,22 @@ local State = require(controllers:WaitForChild("State"))
 local Camera = require(controllers:WaitForChild("Camera"))
 local Ballistics = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Ballistics"))
 local WeaponRegistry = require(ReplicatedStorage:WaitForChild("Weapons"):WaitForChild("Registry"))
+local Items = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Items"))
 
 local settings = {
     silentAim = true,
     noSpread = true,
     noRecoil = true,
-    fovRadius = 150,
+    fovRadius = 300,
     showFov = true,
-    maxDistance = 500,
+    snapline = false,
+    teamCheck = true,
+    protectFriends = true,
+    targets = {Criminal = true, Policia = true, Civil = true},
+    hitParts = {Cabeca = true, Peito = false},
+    wallCheck = true,
+    maxDistance = 1500,
+    hitChance = 100,
     prediction = true,
 }
 
@@ -74,19 +82,13 @@ local function refreshFriend(player)
     if player == localPlayer then
         return
     end
-    friendStatus[player] = nil
-    task.spawn(function()
-        local ok, isFriend = pcall(localPlayer.IsFriendsWith, localPlayer, player.UserId)
-        if runtime.alive() and player.Parent == Players then
-            friendStatus[player] = ok and isFriend or nil
-        end
-    end)
+    local ok, isFriend = pcall(localPlayer.IsFriendsWith, localPlayer, player.UserId)
+    friendStatus[player] = if ok then isFriend else true
 end
 
-for _, player in Players:GetPlayers() do
-    refreshFriend(player)
-end
-runtime.connect(Players.PlayerAdded, refreshFriend)
+runtime.connect(Players.PlayerAdded, function(player)
+    friendStatus[player] = nil
+end)
 runtime.connect(Players.PlayerRemoving, function(player)
     friendStatus[player] = nil
 end)
@@ -95,8 +97,18 @@ local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
 rayParams.IgnoreWater = true
 
-local function targetPoint(part, origin)
-    local point = part.Position
+local function playerRole(player, character)
+    if character:GetAttribute("Criminal") == true then
+        return "Criminal"
+    end
+    if player:GetAttribute("Cop") == true then
+        return "Policia"
+    end
+    return "Civil"
+end
+
+local function targetPoint(part, origin, localOffset)
+    local point = part.CFrame:PointToWorldSpace(localOffset)
     local weapon = State.Weapon
     local spec = weapon and weapon.Spec
     if settings.prediction and spec and spec.Mode ~= "Hitscan" and type(spec.Velocity) == "number" and spec.Velocity > 0 then
@@ -108,55 +120,125 @@ local function targetPoint(part, origin)
     return point
 end
 
+local function firstSolidHit(origin, point, filters)
+    local activeFilters = table.clone(filters)
+    for _ = 1, 5 do
+        rayParams.FilterDescendantsInstances = activeFilters
+        local hit = workspace:Raycast(origin, point - origin, rayParams)
+        if not hit then
+            return nil
+        end
+        local instance = hit.Instance
+        if instance:FindFirstAncestorOfClass("Accessory") or (instance:IsA("BasePart") and instance.Transparency >= 0.95 and not instance.CanCollide) then
+            table.insert(activeFilters, instance)
+        else
+            return hit
+        end
+    end
+    return nil
+end
+
+local function aimPointForPart(part, character, origin, filters)
+    local offsets = if part.Name == "Head" then {
+        Vector3.new(0, part.Size.Y * 0.28, 0),
+        Vector3.zero,
+        Vector3.new(part.Size.X * 0.25, part.Size.Y * 0.18, 0),
+        Vector3.new(-part.Size.X * 0.25, part.Size.Y * 0.18, 0),
+    } else {Vector3.zero}
+    local bodyFallback = nil
+    for _, offset in offsets do
+        local point = targetPoint(part, origin, offset)
+        if not settings.wallCheck then
+            return point
+        end
+        local hit = firstSolidHit(origin, point, filters)
+        if hit and hit.Instance == part then
+            return point
+        end
+        if hit and hit.Instance:IsDescendantOf(character) and not bodyFallback then
+            bodyFallback = point
+        end
+    end
+    return bodyFallback
+end
+
 local function pickTarget(origin)
     local camera = workspace.CurrentCamera
     if not camera then
         return nil
     end
     local center = camera.ViewportSize * 0.5
-    local bestPoint = nil
+    local bestTarget = nil
     local bestScreenDistance = settings.fovRadius
     local bestDistance = math.huge
     local weapon = State.Weapon
     local weaponRange = if weapon and type(weapon.Range) == "number" and weapon.Range > 0 then weapon.Range else math.huge
-    local range = math.min(settings.maxDistance, weaponRange)
-    rayParams.FilterDescendantsInstances = {localPlayer.Character}
+    local range = if settings.maxDistance == 0 then weaponRange else math.min(settings.maxDistance, weaponRange)
+    local ownCharacter = localPlayer.Character
+    local filters = {}
+    if ownCharacter then table.insert(filters, ownCharacter) end
+    table.insert(filters, camera)
+    local clientFx = workspace:FindFirstChild("ClientFx")
+    if clientFx then table.insert(filters, clientFx) end
+    local ownRole = ownCharacter and playerRole(localPlayer, ownCharacter)
 
     for _, player in Players:GetPlayers() do
-        if player ~= localPlayer and friendStatus[player] == false then
+        if player ~= localPlayer then
+            if settings.protectFriends and friendStatus[player] == nil then
+                refreshFriend(player)
+            end
+        end
+        if player ~= localPlayer and (not settings.protectFriends or friendStatus[player] == false) then
             local character = player.Character
             local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-            local part = character and (character:FindFirstChild("Head") or character:FindFirstChild("HumanoidRootPart"))
-            if humanoid and humanoid.Health > 0 and part and part:IsA("BasePart") then
-                local projected, onScreen = camera:WorldToViewportPoint(part.Position)
-                local screenDistance = (Vector2.new(projected.X, projected.Y) - center).Magnitude
-                if onScreen and projected.Z > 0 and screenDistance <= bestScreenDistance then
-                    local point = targetPoint(part, origin)
-                    local delta = point - origin
-                    local distance = delta.Magnitude
-                    if distance > 0.05 and distance <= range then
-                        local hit = workspace:Raycast(origin, part.Position - origin, rayParams)
-                        if hit and hit.Instance:IsDescendantOf(character) and (screenDistance < bestScreenDistance or distance < bestDistance) then
-                            bestPoint = point
-                            bestScreenDistance = screenDistance
-                            bestDistance = distance
+            local role = character and playerRole(player, character)
+            if humanoid and humanoid.Health > 0 and settings.targets[role] and (not settings.teamCheck or role ~= ownRole) then
+                local parts = {}
+                local head = character:FindFirstChild("Head")
+                local chest = character:FindFirstChild("UpperTorso") or character:FindFirstChild("Torso")
+                if settings.hitParts.Cabeca and head then table.insert(parts, head) end
+                if settings.hitParts.Peito and chest then table.insert(parts, chest) end
+                for _, part in parts do
+                    if part and part:IsA("BasePart") then
+                        local projected, onScreen = camera:WorldToViewportPoint(part.Position)
+                        local screenDistance = (Vector2.new(projected.X, projected.Y) - center).Magnitude
+                        if onScreen and projected.Z > 0 and screenDistance <= bestScreenDistance then
+                            local distance = (part.Position - origin).Magnitude
+                            if distance > 0.05 and distance <= range and (screenDistance < bestScreenDistance or distance < bestDistance) then
+                                local point = aimPointForPart(part, character, origin, filters)
+                                if point then
+                                    bestTarget = {player = player, part = part, point = point, screen = Vector2.new(projected.X, projected.Y), distance = distance}
+                                    bestScreenDistance = screenDistance
+                                    bestDistance = distance
+                                    break
+                                end
+                            end
                         end
                     end
                 end
             end
         end
     end
-    return bestPoint
+    return bestTarget
 end
+runtime.settings = settings
+runtime.pickTarget = pickTarget
+runtime.friendStatus = friendStatus
 
 local originalSpreadDirection = Ballistics.spreadDirection
+local shotRandom = Random.new()
+runtime.shots = {seen = 0, aimed = 0, lastTarget = "", lastPart = ""}
 runtime.override(Ballistics, "spreadDirection", function(direction, spread, seed)
-    if settings.silentAim and State.Weapon then
+    runtime.shots.seen += 1
+    if settings.silentAim and settings.hitChance > 0 and shotRandom:NextInteger(1, 100) <= settings.hitChance then
         local origin = State.ShotOrigin or State.Muzzle
         if typeof(origin) == "Vector3" then
-            local point = pickTarget(origin)
-            if point then
-                return (point - origin).Unit
+            local target = pickTarget(origin)
+            if target then
+                runtime.shots.aimed += 1
+                runtime.shots.lastTarget = target.player.Name
+                runtime.shots.lastPart = target.part.Name
+                return (target.point - origin).Unit
             end
         end
     end
@@ -196,7 +278,7 @@ assert(fluentChunk, compileError)
 local Fluent = fluentChunk()
 local Window = Fluent:CreateWindow({
     Title = "Barbara | Empoeirados",
-    SubTitle = "Combat",
+    SubTitle = "Silent Aim",
     TabWidth = 160,
     Size = UDim2.fromOffset(580, 460),
     Acrylic = true,
@@ -205,6 +287,11 @@ local Window = Fluent:CreateWindow({
 })
 
 local fovCircle = Drawing.new("Circle")
+local snapline = Drawing.new("Line")
+snapline.Color = Color3.fromRGB(80, 190, 255)
+snapline.Thickness = 1.5
+snapline.Transparency = 1
+snapline.Visible = false
 fovCircle.Radius = settings.fovRadius
 fovCircle.Color = Color3.fromRGB(80, 190, 255)
 fovCircle.Thickness = 2
@@ -213,6 +300,7 @@ fovCircle.Transparency = 1
 fovCircle.Visible = false
 runtime.onCleanup(function()
     fovCircle:Remove()
+    snapline:Remove()
     Fluent:Destroy()
 end)
 runtime.connect(RunService.RenderStepped, function()
@@ -221,14 +309,23 @@ runtime.connect(RunService.RenderStepped, function()
         fovCircle.Position = camera.ViewportSize * 0.5
         fovCircle.Radius = settings.fovRadius
         fovCircle.Visible = settings.silentAim and settings.showFov
+        local origin = State.ShotOrigin or State.Muzzle or camera.CFrame.Position
+        local target = if settings.silentAim and settings.snapline and typeof(origin) == "Vector3" then pickTarget(origin) else nil
+        snapline.Visible = target ~= nil
+        if target then
+            snapline.From = camera.ViewportSize * 0.5
+            snapline.To = target.screen
+        end
     else
         fovCircle.Visible = false
+        snapline.Visible = false
     end
 end)
 
-local Combat = Window:AddTab({Title = "Combate", Icon = "crosshair"})
+local SilentTab = Window:AddTab({Title = "Silent Aim", Icon = "crosshair"})
 local EspTab = Window:AddTab({Title = "ESP", Icon = "scan-eye"})
-local Settings = Window:AddTab({Title = "Ajustes", Icon = "settings"})
+local WeaponsTab = Window:AddTab({Title = "Armas", Icon = "settings"})
+local ConfigTab = Window:AddTab({Title = "Configurações", Icon = "save"})
 
 local esp = {
     enabled = true,
@@ -363,13 +460,33 @@ local function equippedWeapon(character)
     return definition and definition.DisplayName or weaponId
 end
 
-local function loadoutName(player)
-    local name = player:GetAttribute("LoadoutName") or player:GetAttribute("Loadout") or player:GetAttribute("PoliceKit")
-    return if type(name) == "string" and name ~= "" then name else "?"
+local function visibleLoadoutValue(character)
+    local total = 0
+    local stowedIds = {}
+    for slot = 1, 2 do
+        local model = character:FindFirstChild("StowedWeapon" .. slot)
+        local source = model and model:GetAttribute("Source")
+        local weaponId = if type(source) == "string" then source:match("^[%w_%-]+") else nil
+        if weaponId then
+            local sale = Items.sale("Gun:" .. weaponId)
+            if type(sale) == "number" then
+                total += sale
+                stowedIds[weaponId] = true
+            end
+        end
+    end
+    local equipped = character:GetAttribute("Weapon")
+    if type(equipped) == "string" and equipped ~= "" and not stowedIds[equipped] then
+        local sale = Items.sale("Gun:" .. equipped)
+        if type(sale) == "number" then
+            total += sale
+        end
+    end
+    return if total > 0 then ">= $" .. tostring(math.floor(total)) .. " (armas)" else "?"
 end
 
 local function bagValue(player, character)
-    local value = player:GetAttribute("BagValue") or player:GetAttribute("CarryValue") or character:GetAttribute("BagValue")
+    local value = player:GetAttribute("DirtyCash") or character:GetAttribute("DirtyCash")
     return if type(value) == "number" then "$" .. tostring(math.floor(value)) else "?"
 end
 
@@ -432,7 +549,8 @@ local function drawEspPlayer(player, camera, localRoot)
     local rootPoint, rootOnScreen = camera:WorldToViewportPoint(root.Position)
     local headPoint, headOnScreen = camera:WorldToViewportPoint(head.Position)
     local teamName, teamColor = teamInfo(player, character)
-    local color = if esp.teamColor then teamColor else WHITE
+    local baseColor = if esp.teamColor then teamColor else WHITE
+    local boxColor = if teamName == "Policia" then BLUE else WHITE
     local isOnScreen = rootOnScreen and headOnScreen and rootPoint.Z > 0 and headPoint.Z > 0
     local visible = false
     if isOnScreen then
@@ -440,11 +558,9 @@ local function drawEspPlayer(player, camera, localRoot)
         local hit = workspace:Raycast(camera.CFrame.Position, head.Position - camera.CFrame.Position, espRayParams)
         visible = not hit or hit.Instance:IsDescendantOf(character)
     end
-    if esp.visibility and not visible then
-        color = RED
-    end
+    local visibilityColor = if esp.visibility and not visible then RED else baseColor
     if not isOnScreen then
-        drawOffscreenArrow(state, viewport, rootPoint, color)
+        drawOffscreenArrow(state, viewport, rootPoint, visibilityColor)
         return
     end
 
@@ -466,7 +582,7 @@ local function drawEspPlayer(player, camera, localRoot)
     if esp.boxes then
         state.box.Position = Vector2.new(left, top)
         state.box.Size = Vector2.new(width, height)
-        state.box.Color = color
+        state.box.Color = boxColor
         state.box.Visible = true
     end
     local lineY = top - 17
@@ -487,8 +603,8 @@ local function drawEspPlayer(player, camera, localRoot)
         setEspText(state.weapon, equippedWeapon(character), Vector2.new(centerX, bottom + 17), WHITE)
     end
     local extra = {}
-    if esp.loadout then table.insert(extra, "Loadout: " .. loadoutName(player)) end
-    if esp.bagValue then table.insert(extra, "Bolsa: " .. bagValue(player, character)) end
+    if esp.loadout then table.insert(extra, "Loadout: " .. visibleLoadoutValue(character)) end
+    if esp.bagValue then table.insert(extra, "Dinheiro sujo: " .. bagValue(player, character)) end
     setEspText(state.extra, table.concat(extra, " | "), Vector2.new(centerX, bottom + 32), WHITE)
     if esp.visibility then
         setEspText(state.status, if visible then "Visible" else "Not Visible", Vector2.new(centerX, bottom + 47), if visible then WHITE else RED)
@@ -507,13 +623,13 @@ local function drawEspPlayer(player, camera, localRoot)
     end
     if esp.headdot then
         state.dot.Position = Vector2.new(headPoint.X, headPoint.Y)
-        state.dot.Color = color
+        state.dot.Color = visibilityColor
         state.dot.Visible = true
     end
     if esp.tracers then
         state.tracer.From = Vector2.new(viewport.X * 0.5, viewport.Y - 4)
         state.tracer.To = Vector2.new(rootPoint.X, rootPoint.Y)
-        state.tracer.Color = color
+        state.tracer.Color = visibilityColor
         state.tracer.Visible = true
     end
     if esp.skeleton then
@@ -527,7 +643,7 @@ local function drawEspPlayer(player, camera, localRoot)
                     local bone = state.bones[index]
                     bone.From = Vector2.new(a.X, a.Y)
                     bone.To = Vector2.new(b.X, b.Y)
-                    bone.Color = color
+                    bone.Color = visibilityColor
                     bone.Visible = true
                 end
             end
@@ -558,55 +674,102 @@ runtime.connect(RunService.RenderStepped, function(deltaTime)
     end
 end)
 
-Combat:AddToggle("BarbaraSilentAim", {
+SilentTab:AddToggle("BarbaraSilentAim", {
     Title = "Silent aim",
-    Description = "Alvo visivel; amigos excluidos.",
     Default = true,
     Callback = function(value) settings.silentAim = value end,
 })
-Combat:AddToggle("BarbaraNoSpread", {
-    Title = "No spread",
-    Description = "Trajetoria central sem dispersao.",
+SilentTab:AddToggle("BarbaraShowFov", {
+    Title = "Show silent FOV",
     Default = true,
-    Callback = function(value) settings.noSpread = value end,
+    Callback = function(value) settings.showFov = value end,
 })
-Combat:AddToggle("BarbaraNoRecoil", {
-    Title = "No recoil",
-    Description = "Remove deslocamento e impulso da camera.",
+SilentTab:AddToggle("BarbaraSnapline", {
+    Title = "Target snapline",
+    Default = false,
+    Callback = function(value) settings.snapline = value end,
+})
+SilentTab:AddToggle("BarbaraTeamCheck", {
+    Title = "Team check",
     Default = true,
-    Callback = function(value) settings.noRecoil = value end,
+    Callback = function(value) settings.teamCheck = value end,
 })
-Settings:AddSlider("BarbaraFov", {
-    Title = "FOV do silent aim",
-    Description = "Raio do circulo em pixels; somente alvos dentro dele.",
-    Default = 150,
+SilentTab:AddToggle("BarbaraProtectFriends", {
+    Title = "Protect friends",
+    Default = true,
+    Callback = function(value) settings.protectFriends = value end,
+})
+local targetDropdown = SilentTab:AddDropdown("BarbaraSilentTarget", {
+    Title = "Silent target",
+    Description = "Selecione um ou mais grupos.",
+    Values = {"Criminal", "Policia", "Civil"},
+    Multi = true,
+    Default = {"Criminal", "Policia", "Civil"},
+})
+targetDropdown:OnChanged(function(value)
+    settings.targets = value
+end)
+local hitPartDropdown = SilentTab:AddDropdown("BarbaraSilentHitPart", {
+    Title = "Silent hit part",
+    Description = "Cabeca tem prioridade quando ambas estao marcadas.",
+    Values = {"Cabeca", "Peito"},
+    Multi = true,
+    Default = {"Cabeca"},
+})
+hitPartDropdown:OnChanged(function(value)
+    settings.hitParts = value
+end)
+SilentTab:AddToggle("BarbaraWallCheck", {
+    Title = "Silent wall check",
+    Default = true,
+    Callback = function(value) settings.wallCheck = value end,
+})
+SilentTab:AddSlider("BarbaraFov", {
+    Title = "Silent FOV",
+    Description = "Raio do circulo em pixels.",
+    Default = 300,
     Min = 20,
     Max = 600,
     Rounding = 0,
     Callback = function(value) settings.fovRadius = value end,
 })
-Settings:AddToggle("BarbaraShowFov", {
-    Title = "Mostrar circulo do FOV",
-    Description = "Exibe o limite usado pelo silent aim.",
-    Default = true,
-    Callback = function(value) settings.showFov = value end,
-})
-Settings:AddSlider("BarbaraMaxDistance", {
-    Title = "Distancia maxima",
-    Description = "Alvos alem deste limite, em studs, sao ignorados.",
-    Default = 500,
-    Min = 10,
-    Max = 2000,
+SilentTab:AddSlider("BarbaraMaxDistance", {
+    Title = "Silent max distance",
+    Description = "Em studs; 0 usa apenas o alcance da arma.",
+    Default = 1500,
+    Min = 0,
+    Max = 1500,
     Rounding = 0,
     Callback = function(value) settings.maxDistance = value end,
 })
-Settings:AddToggle("BarbaraPrediction", {
+SilentTab:AddSlider("BarbaraHitChance", {
+    Title = "Silent hit chance",
+    Description = "Chance de redirecionar cada disparo, em porcentagem.",
+    Default = 100,
+    Min = 0,
+    Max = 100,
+    Rounding = 0,
+    Callback = function(value) settings.hitChance = value end,
+})
+WeaponsTab:AddToggle("BarbaraNoSpread", {
+    Title = "No spread",
+    Description = "Trajetoria central sem dispersao.",
+    Default = true,
+    Callback = function(value) settings.noSpread = value end,
+})
+WeaponsTab:AddToggle("BarbaraNoRecoil", {
+    Title = "No recoil",
+    Description = "Remove deslocamento e impulso da camera.",
+    Default = true,
+    Callback = function(value) settings.noRecoil = value end,
+})
+WeaponsTab:AddToggle("BarbaraPrediction", {
     Title = "Predicao de projeteis",
     Description = "Compensa movimento e queda em armas de projetil.",
     Default = true,
     Callback = function(value) settings.prediction = value end,
 })
-Settings:AddParagraph({
+WeaponsTab:AddParagraph({
     Title = "Atalho",
     Content = "Ctrl esquerdo minimiza ou restaura a janela.",
 })
@@ -625,8 +788,8 @@ for _, option in {
     {"BarbaraEspTracers", "Show tracers", "tracers"},
     {"BarbaraEspTeam", "Show team", "team"},
     {"BarbaraEspTeamColor", "Show team color", "teamColor"},
-    {"BarbaraEspLoadout", "Show loadout name", "loadout"},
-    {"BarbaraEspBagValue", "Show bag value", "bagValue"},
+    {"BarbaraEspLoadout", "Show loadout value", "loadout"},
+    {"BarbaraEspBagValue", "Show dirty cash", "bagValue"},
     {"BarbaraEspArrows", "Show offscreen arrows", "arrows"},
 } do
     local key = option[3]
@@ -663,6 +826,19 @@ EspTab:AddSlider("BarbaraEspMaxDistance", {
     Rounding = 0,
     Callback = function(value) esp.maxDistance = value end,
 })
+EspTab:AddParagraph({
+    Title = "Valores de inventario",
+    Content = "Dinheiro sujo: ? quando nao replicado. Loadout >= indica apenas o valor minimo das armas visiveis; municao e itens ocultos nao entram na soma.",
+})
+
+local saveSource = game:HttpGet("https://raw.githubusercontent.com/dawid-scripts/Fluent/master/Addons/SaveManager.lua")
+local saveChunk, saveCompileError = loadstring(saveSource)
+assert(saveChunk, saveCompileError)
+local SaveManager = saveChunk()
+SaveManager:SetLibrary(Fluent)
+SaveManager:SetFolder("Barbara/Empoeirados")
+SaveManager:BuildConfigSection(ConfigTab)
+SaveManager:LoadAutoloadConfig()
 
 Window:SelectTab(1)
-print("Barbara Fluent carregada; amigos ficam fora da selecao de alvo.")
+print("Barbara Fluent carregada; silent aim e configuracoes prontos.")
